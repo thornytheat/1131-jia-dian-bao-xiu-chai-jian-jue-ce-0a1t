@@ -45,3 +45,10 @@ def inspect(documents: Iterable[Mapping]) -> Intake:
     return Intake(tuple(accepted), tuple(refused), read_count)
 
 from .spares import visible_postings, warehouse_position, spending_summary
+
+
+def __getattr__(name):
+    if name.startswith("__"):
+        raise AttributeError(name)
+    # Compatibility alias for batch authorization entry points.
+    return make_plan

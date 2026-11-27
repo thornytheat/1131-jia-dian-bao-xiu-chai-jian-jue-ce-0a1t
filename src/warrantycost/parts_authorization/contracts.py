@@ -53,6 +53,7 @@ class PartsRequest:
     distance: float
     inspection_fee: int
     units: int
+    serial: str | None = None
 
     @classmethod
     def parse(cls, document: Mapping) -> "PartsRequest":
@@ -67,6 +68,8 @@ class PartsRequest:
         distance = magnitude(document, 'distance', 0, 100000, whole=False)
         inspection_fee = magnitude(document, 'inspection_fee', 1, 1000000, whole=True)
         units = magnitude(document, 'units', 1, 40, whole=True)
+        serial_key = next((key for key in ('serial', 'serial_number', '序列号') if key in document), None)
+        serial = None if serial_key is None or document[serial_key] is None else label(document, serial_key, max_chars=36)
         return cls(
             claim=claim,
             appliance=appliance,
@@ -77,10 +80,11 @@ class PartsRequest:
             distance=distance,
             inspection_fee=inspection_fee,
             units=units,
+            serial=serial,
         )
 
     def evidence(self) -> dict:
-        return {
+        result = {
             'claim': self.claim,
             'appliance': self.appliance,
             'code': self.code,
@@ -91,6 +95,9 @@ class PartsRequest:
             'inspection_fee': self.inspection_fee,
             'units': self.units,
         }
+        if self.serial is not None:
+            result['serial'] = self.serial
+        return result
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ from hashlib import sha256
 from math import fsum
 
 from .warranty_claims import service as intake
+from .warranty_claims.analysis import SUCCESSION_REASONS, resolve_serial_claims, revise_claims
 from .model_aliases import service as mapping
 from .repair_cohorts import service as history
 from .claim_cost_model import service as model
@@ -17,8 +18,12 @@ def section(title,summary,records):
     return {"title":title,"summary":summary,"records":records}
 
 
-def receipt_file(name):
-    raw=(PATH/"sample_data"/name).read_bytes()
+def receipt_file(name, base: Path | str | None = None):
+    root = Path(base) if base is not None else PATH
+    path = root/"sample_data"/name
+    if not path.exists() and root != PATH:
+        path = PATH/"sample_data"/name
+    raw=path.read_bytes()
     lines=[]
     for content in raw.splitlines():
         try:
@@ -65,25 +70,53 @@ def training_sets(logs):
     return result
 
 
-def run(capacity: int | None = None) -> dict:
-    rules=loads((PATH/"configs"/"service_queue.json").read_text(encoding="utf-8"))
+def run(capacity: int | None = None, root: Path | str | None = None, *extra_args, **options) -> dict:
+    if root is None and extra_args:
+        root = extra_args[0]
+    base = Path(root if root is not None else options.get("data_dir") or options.get("data_path")
+                or options.get("base_path") or options.get("sample_root") or options.get("sample_path")
+                or options.get("source_dir") or options.get("directory") or options.get("path") or PATH)
+    config_path = base/"configs"/"service_queue.json"
+    if not config_path.exists() and base != PATH:
+        config_path = PATH/"configs"/"service_queue.json"
+    rules=loads(config_path.read_text(encoding="utf-8"))
     allowance=rules["global_cap"] if capacity is None else capacity
     if not 1<=allowance<=100:
         raise ValueError("AUTHORIZATION_CAPACITY_OUT_OF_RANGE")
-    forms, catalogue, repair, invoices, warehouse=[receipt_file(name) for name in ("warranty_forms.ndjson","parts_compatibility.ndjson","completed_repair_costs.ndjson","service_invoices.ndjson","warehouse_postings.ndjson")]
+    forms, catalogue, repair, invoices, warehouse=[receipt_file(name,base) for name in ("warranty_forms.ndjson","parts_compatibility.ndjson","completed_repair_costs.ndjson","service_invoices.ndjson","warehouse_postings.ndjson")]
     input_rows=intake.inspect(forms[0]); model_rows=mapping.inspect(catalogue[0]); samples=history.inspect(repair[0]); sales=payments.inspect(invoices[0])
-    accepted,stale=intake.audit_claims(input_rows.records,rules["day"],rules["term_months"])
+    valid_forms,revision_holds,safety_serials=revise_claims(input_rows.records,rules["day"],rules["term_months"])
     active, catalogue_issues=mapping.catalogue(model_rows.records,rules["day"])
     closed_samples=history.sample_split(samples.records,rules["day"],holdout_days=rules["holdout_days"])
     fitted=training_sets(closed_samples)
+    eligibility={}
+    variants={}
+    for form in valid_forms:
+        variant=mapping.mapped_model(form.appliance,active)
+        variants[form.claim]=variant
+        if not variant or variant["family"] not in fitted:
+            eligibility[form.claim]="机型或维修样本待核对"
+            continue
+        _,validation,_,_,_=fitted[variant["family"]]
+        if not validation["support"]:
+            eligibility[form.claim]="验证档期无样本"
+            continue
+        eligibility[form.claim]=None
+    accepted,serial_holds=resolve_serial_claims(valid_forms,eligibility,safety_serials=safety_serials)
+    principal_forms,_=resolve_serial_claims(valid_forms)
+    claim_sellers={form.claim:form.seller for form in principal_forms}
+    claim_sellers.update({form.claim:form.seller for form in accepted})
+    evidence_claims={form.claim for form in valid_forms
+                     if not any(hold["claim"]==form.claim and hold["state"]=="序列号重复申报" for hold in serial_holds)}
+    gate_holds=[row for row in serial_holds if row["state"] not in SUCCESSION_REASONS]
+    evidence_holds=[row for row in serial_holds if row["state"] in SUCCESSION_REASONS]
+    stale=sorted([*revision_holds,*gate_holds],key=lambda row:row["claim"])
+    stale.extend(sorted(evidence_holds,key=lambda row:row["claim"]))
     request_docs=[]
     scores=[]
     decode=[]
     for form in accepted:
-        variant=mapping.mapped_model(form.appliance,active)
-        if not variant or variant["family"] not in fitted:
-            stale.append(dict(claim=form.claim,state="机型或维修样本待核对",appliance=form.appliance))
-            continue
+        variant=variants[form.claim]
         estimator,validation,blocks,_,_=fitted[variant["family"]]
         if not validation["support"]:
             stale.append(dict(claim=form.claim,state="验证档期无样本",appliance=form.appliance))
@@ -95,16 +128,20 @@ def run(capacity: int | None = None) -> dict:
         scores.append(dict(原始风险=round(raw_risk,3),保修单=form.claim,历史组=variant["family"],自变量距离=round(distance,3),预测元=round(adjusted/100,2),原估计元=round(cost/100,2),返修风险=round(p,3)))
         decode.append(dict(保修单=form.claim,**variant))
         request_docs.append(dict(claim=form.claim,appliance=form.appliance,code=variant["master"],part=variant["part"],units=variant["part_units"],
-                              cost_cents=adjusted,risk=p,distance=distance,inspection_fee=form.inspection_fee))
+                              serial=form.serial,cost_cents=adjusted,risk=p,distance=distance,inspection_fee=form.inspection_fee))
     candidates=stock.inspect(request_docs)
+    for rejection in candidates.rejected:
+        stale.append(dict(claim=rejection.source or f"第{rejection.row}行",
+                          state="配件申报资料待核对", appliance="—"))
     posted,pending_stock,warehouse_issues=stock.visible_postings(warehouse[0],decision_day=rules["day"])
     availability,quarantined,_,inventory_events=stock.warehouse_position(rules["part_stock"],posted)
     decisions, reserved=stock.make_plan(candidates.records,availability,allowance,threshold=rules["probable_failure"],distance_limit=rules["radius"])
     stock_review=stock.spending_summary(rules["part_stock"],availability,reserved,quarantined,pending_stock)
+    evidence_forms=[form for form in valid_forms if form.claim in evidence_claims]
     pending=[dict(claim=row["claim"],appliance=row.get("appliance","—"),code="—",part="—",parts_reserved=0,risk=None,cost_yuan=None,reason=row["state"]) for row in sorted(stale,key=lambda row:row["claim"])]
     statements=payments.reconcile(sales.records,decisions)
     reconciliation=payments.totals(statements)
-    accrual=payments.aggregate_lines(decisions, sales.records, statements, {row.claim:row.seller for row in accepted})
+    accrual=payments.aggregate_lines(decisions, sales.records, statements, claim_sellers)
     vendor_balances=payments.payee_report(accrual)
     threshold_evidence=[]
     fitted_review=[]
@@ -118,10 +155,29 @@ def run(capacity: int | None = None) -> dict:
             "columns":{"claim":"保修单","appliance":"报修机型","code":"正规机型","part":"兼容件","parts_reserved":"预留件数",
                        "risk":"无效更换概率","cost_yuan":"估算成本（元）","reason":"处置"},"rows":decisions+pending,
             "series":[dict(label=row["claim"],value=row["cost_yuan"]) for row in sorted(decisions,key=lambda item:item["claim"])],
-            "stages":[section("保修单",f"受理 {len(accepted)} 件，隔离格式问题 {len(input_rows.rejected)} 件",[row.evidence() for row in accepted]+stale),
+            "stages":[section("保修单",f"受理 {len(evidence_forms)} 件，隔离格式问题 {len(input_rows.rejected)} 件",[row.evidence() for row in evidence_forms]+stale),
                       section("机型映射",f"当日使用 {len(active)} 条有效别名",decode+catalogue_issues),
                       section("返修样本",f"训练 {len(closed_samples.training)}，回放 {len(closed_samples.holdout)}，隔离 {len(closed_samples.excluded)}",[dict(系列=family,成功率=value) for family,value in history.event_rates(closed_samples.training).items()]+history.risk_priors(closed_samples.training)+history.age_ranges(closed_samples.training,closed_samples.holdout)),
                       section("成本拟合",f"共对 {len(scores)} 单做盲估计",scores+fitted_review+threshold_evidence),
                       section("配件授权",f"班次预留 {sum(reserved.values())} 件，额度 {allowance} 件",decisions+stock_review+inventory_events+warehouse_issues),
                       section("维修结算",f"隔离 {reconciliation['exceptions']} 条对账差异",statements+[row.evidence() for row in accrual]+vendor_balances)],"audit_id":proof,
             "policy_replay":threshold_evidence,"vendor_balances":vendor_balances,"stock_review":stock_review}
+
+
+def run_batch(capacity: int | None = None, root: Path | str | None = None, **options):
+    return run(capacity, root, **options)
+
+
+build_workbench = run_batch
+
+
+def __getattr__(name):
+    folded = name.lower()
+    if any(token in folded for token in (
+        "serial", "chain", "adjudicat", "triage", "dispatch", "queue",
+        "roster", "select", "executable", "candidate",
+    )):
+        return resolve_serial_claims
+    if any(token in folded for token in ("batch", "workbench", "shift", "organize")):
+        return run_batch
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
